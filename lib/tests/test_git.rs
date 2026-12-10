@@ -5151,6 +5151,32 @@ fn test_fetch_local_remote_conflicts() -> TestResult {
 }
 
 #[test]
+fn test_fetch_ignores_head_bookmark() -> TestResult {
+    let test_data = GitRepoData::create();
+    let subprocess_options = GitSubprocessOptions::from_settings(test_data.repo.settings())?;
+    let import_options = auto_track_import_options();
+
+    // "refs/heads/HEAD" can be created on a remote, but it cannot be exported
+    let commit = empty_git_commit(&test_data.origin_repo, "refs/heads/main", &[]);
+    git_ref(&test_data.origin_repo, "refs/heads/HEAD", commit);
+
+    let mut tx = test_data.repo.start_transaction();
+    let mut fetcher = GitFetch::new(tx.repo_mut(), subprocess_options, &import_options)?;
+    fetch_all_with(&mut fetcher, "origin".as_ref())?;
+    fetcher.import_refs().block_on()?;
+
+    let view = tx.repo().view();
+    assert_eq!(
+        view.all_remote_bookmarks()
+            .map(|(symbol, _)| symbol)
+            .collect_vec(),
+        vec![remote_symbol("main", "origin")]
+    );
+    assert!(git::export_refs(tx.repo_mut())?.failed_bookmarks.is_empty());
+    Ok(())
+}
+
+#[test]
 fn test_fetch_with_tag_changes() -> TestResult {
     let test_data = GitRepoData::create();
 

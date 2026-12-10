@@ -401,7 +401,9 @@ fn parse_fetched_ref(full_name: &GitRefName) -> Option<(GitRefKind, RemoteRefSym
     .into_iter()
     .find_map(|(kind, prefix)| Some((kind, full_name.as_str().strip_prefix(prefix)?)))?;
     let (remote, name) = remote_and_name.split_once('/')?;
-    if remote == REMOTE_NAME_FOR_LOCAL_GIT_REPO {
+    // Git CLI says 'HEAD' is not a valid branch name
+    if remote == REMOTE_NAME_FOR_LOCAL_GIT_REPO || (kind == GitRefKind::Bookmark && name == "HEAD")
+    {
         return None;
     }
     let name = RefName::new(name);
