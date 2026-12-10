@@ -101,10 +101,15 @@ impl ReadonlyTable {
         };
         let parent_filename_len = read_u32(file)?;
         let maybe_parent_file = if parent_filename_len > 0 {
+            // Reject corrupt lengths before allocating
+            if parent_filename_len as usize != SEGMENT_FILE_NAME_LENGTH {
+                return Err(to_load_err(io::ErrorKind::InvalidData.into()));
+            }
             let mut parent_filename_bytes = vec![0; parent_filename_len as usize];
             file.read_exact(&mut parent_filename_bytes)
                 .map_err(to_load_err)?;
-            let parent_filename = String::from_utf8(parent_filename_bytes).unwrap();
+            let parent_filename = String::from_utf8(parent_filename_bytes)
+                .map_err(|err| to_load_err(io::Error::new(io::ErrorKind::InvalidData, err)))?;
             let parent_file = store.load_table(parent_filename)?;
             Some(parent_file)
         } else {
@@ -114,16 +119,30 @@ impl ReadonlyTable {
         let index_size = num_local_entries * ReadonlyTableIndexEntry::size(key_size);
         let mut data = vec![];
         file.read_to_end(&mut data).map_err(to_load_err)?;
+        if data.len() < index_size {
+            return Err(to_load_err(io::ErrorKind::UnexpectedEof.into()));
+        }
         let values = data.split_off(index_size);
         let index = data;
-        Ok(Arc::new(Self {
+        let table = Self {
             key_size,
             parent_file: maybe_parent_file,
             name,
             num_local_entries,
             index,
             values,
-        }))
+        };
+        // Value offsets only increase, so checking the last one is enough
+        if num_local_entries > 0 {
+            let last = ReadonlyTableIndexEntry::new(&table, num_local_entries - 1);
+            if last.value_offset() > table.values.len() {
+                return Err(TableStoreError::LoadSegment {
+                    name: table.name,
+                    err: io::ErrorKind::UnexpectedEof.into(),
+                });
+            }
+        }
+        Ok(Arc::new(table))
     }
 
     pub fn name(&self) -> &str {
@@ -921,6 +940,54 @@ mod tests {
         // Table head shouldn't be removed on empty save
         let table = store.get_head()?;
         assert_eq!(table.get_value(b"abc"), Some(b"value".as_slice()));
+        Ok(())
+    }
+
+    #[test_case(8; "header only")]
+    #[test_case(12; "partial index")]
+    #[test_case(26; "partial values")]
+    fn stacked_table_truncated_segment(len: u64) -> TestResult {
+        let temp_dir = new_temp_dir();
+        let store = TableStore::init(temp_dir.path().to_path_buf(), 3);
+        let mut mut_table = store.get_head()?.start_mutation();
+        mut_table.add_entry(b"abc".to_vec(), b"value".to_vec());
+        mut_table.add_entry(b"abd".to_vec(), b"value".to_vec());
+        let saved_table = store.save_table(mut_table)?;
+
+        // Without a parent, the header is the parent name length and entry
+        // count (4 bytes each)
+        let segment_path = temp_dir.path().join(saved_table.name());
+        let segment_file = fs::OpenOptions::new().write(true).open(&segment_path)?;
+        segment_file.set_len(len)?;
+        drop(segment_file);
+
+        let store = TableStore::load(temp_dir.path().to_path_buf(), 3);
+        assert!(matches!(
+            store.get_head(),
+            Err(TableStoreError::LoadSegment { .. })
+        ));
+        Ok(())
+    }
+
+    #[test_case(5, b"hello"; "wrong length")]
+    #[test_case(SEGMENT_FILE_NAME_LENGTH, &[0xff; SEGMENT_FILE_NAME_LENGTH]; "non-utf8")]
+    #[test_case(u32::MAX as usize, b""; "huge length")]
+    fn stacked_table_bad_parent_name(len: usize, name: &[u8]) -> TestResult {
+        let temp_dir = new_temp_dir();
+        let store = TableStore::init(temp_dir.path().to_path_buf(), 3);
+        let mut mut_table = store.get_head()?.start_mutation();
+        mut_table.add_entry(b"abc".to_vec(), b"value".to_vec());
+        let saved_table = store.save_table(mut_table)?;
+
+        let mut data = (len as u32).to_le_bytes().to_vec();
+        data.extend_from_slice(name);
+        fs::write(temp_dir.path().join(saved_table.name()), data)?;
+
+        let store = TableStore::load(temp_dir.path().to_path_buf(), 3);
+        assert!(matches!(
+            store.get_head(),
+            Err(TableStoreError::LoadSegment { .. })
+        ));
         Ok(())
     }
 }
