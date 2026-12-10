@@ -468,18 +468,25 @@ pub fn add_trailers_with_template(
         .map_err(|_| user_error("Trailers should be valid utf-8"))?;
     let new_trailers = parse_trailers(&trailer_lines)?;
     let mut description = commit.description().to_owned();
-    if trailers.is_empty() && !new_trailers.is_empty() {
-        if description.is_empty() {
-            // a first empty line where the user will edit the commit summary
+    let mut new_trailers = new_trailers
+        .into_iter()
+        .filter(|new_trailer| !trailers.contains(new_trailer))
+        .peekable();
+    if new_trailers.peek().is_some() {
+        if !description.is_empty() && !description.ends_with('\n') {
             description.push('\n');
         }
-        // create a new paragraph for the trailer
-        description.push('\n');
+        if trailers.is_empty() {
+            if description.is_empty() {
+                // a first empty line where the user will edit the commit summary
+                description.push('\n');
+            }
+            // create a new paragraph for the trailer
+            description.push('\n');
+        }
     }
     for new_trailer in new_trailers {
-        if !trailers.contains(&new_trailer) {
-            writeln!(description, "{}: {}", new_trailer.key, new_trailer.value).unwrap();
-        }
+        writeln!(description, "{}: {}", new_trailer.key, new_trailer.value).unwrap();
     }
     Ok(description)
 }

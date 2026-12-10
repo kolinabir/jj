@@ -16,6 +16,7 @@ use std::path::PathBuf;
 
 use indoc::indoc;
 use testutils::TestResult;
+use testutils::git;
 
 use crate::common::CommandOutput;
 use crate::common::TestEnvironment;
@@ -1138,6 +1139,54 @@ fn test_add_trailer_committer() -> TestResult {
     -----
     "#);
     Ok(())
+}
+
+#[test]
+fn test_add_trailer_description_without_final_newline() {
+    let mut test_env = TestEnvironment::default();
+    test_env.run_jj_in(".", ["git", "init", "repo"]).success();
+    test_env.set_up_fake_editor();
+    let work_dir = test_env.work_dir("repo");
+    test_env.add_config(r#"templates.commit_trailers = '"CC: alice@example.com"'"#);
+
+    // jj itself always ends descriptions with a newline, so create commits
+    // without one in the underlying Git repo
+    let git_repo = git::open(work_dir.root().join(".jj/repo/store/git"));
+    let tree_id = gix::ObjectId::empty_tree(git::object_hash());
+    git::write_commit(
+        &git_repo,
+        "refs/heads/trailer",
+        tree_id,
+        "subject\n\nfoo: bar",
+        &[],
+    );
+    git::write_commit(&git_repo, "refs/heads/subject", tree_id, "subject", &[]);
+    work_dir.run_jj(["git", "import"]).success();
+
+    work_dir.run_jj(["describe", "trailer"]).success();
+    work_dir.run_jj(["describe", "subject"]).success();
+    let output = work_dir.run_jj([
+        "log",
+        "--no-graph",
+        "-r",
+        "trailer | subject",
+        "-T",
+        r#"bookmarks ++ ":\n" ++ description ++ "\n""#,
+    ]);
+    insta::assert_snapshot!(output, @"
+    subject*:
+    subject
+
+    CC: alice@example.com
+
+    trailer*:
+    subject
+
+    foo: bar
+    CC: alice@example.com
+
+    [EOF]
+    ");
 }
 
 #[must_use]
